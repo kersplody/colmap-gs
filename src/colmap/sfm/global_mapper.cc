@@ -1,7 +1,10 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
 #include "colmap/sfm/global_mapper.h"
 
 #include "colmap/estimators/bundle_adjustment_caspar.h"
 #include "colmap/estimators/rotation_averaging.h"
+#include "colmap/estimators/rotation_averaging_ceres.h"
 #include "colmap/math/union_find.h"
 #include "colmap/scene/projection.h"
 #include "colmap/sfm/incremental_mapper.h"
@@ -33,11 +36,33 @@ bool RunBundleAdjustment(const BundleAdjustmentOptions& options,
       ba_config.AddImage(image_id);
     }
   }
-  ba_config.FixGauge(BundleAdjustmentGauge::TWO_CAMS_FROM_WORLD);
 
   auto ba = CreateDefaultBundleAdjuster(options, ba_config, reconstruction);
 
   return ba->Solve()->IsSolutionUsable();
+}
+
+BundleAdjustmentOptions RefinementBundleAdjustmentOptions(
+    const BundleAdjustmentOptions& ba_options, int max_num_iterations) {
+  BundleAdjustmentOptions custom_ba_options = ba_options;
+  custom_ba_options.refine_focal_length = false;
+  custom_ba_options.refine_principal_point = false;
+  custom_ba_options.refine_extra_params = false;
+  custom_ba_options.refine_sensor_from_rig = false;
+  custom_ba_options.refine_rig_from_world = false;
+  custom_ba_options.print_summary = false;
+  custom_ba_options.min_track_length = 0;
+  if (custom_ba_options.ceres) {
+    custom_ba_options.ceres->loss_function_type =
+        CeresLossFunctionType::TRIVIAL;
+    custom_ba_options.ceres->solver_options.function_tolerance = 0.0;
+    custom_ba_options.ceres->solver_options.gradient_tolerance = 1.0;
+    custom_ba_options.ceres->solver_options.parameter_tolerance = 0.0;
+    custom_ba_options.ceres->solver_options.max_num_iterations =
+        max_num_iterations;
+    custom_ba_options.ceres->solver_options.max_linear_solver_iterations = 100;
+  }
+  return custom_ba_options;
 }
 
 }  // namespace
@@ -45,6 +70,7 @@ bool RunBundleAdjustment(const BundleAdjustmentOptions& options,
 RotationEstimatorOptions GlobalMapperOptions::RotationAveraging() const {
   RotationEstimatorOptions opts = rotation_averaging;
   opts.refine_sensor_from_rig = refine_sensor_from_rig;
+  opts.ceres->solver_options.num_threads = num_threads;
   if (random_seed >= 0) {
     opts.random_seed = random_seed;
   }
@@ -75,8 +101,25 @@ BundleAdjustmentOptions GlobalMapperOptions::BundleAdjustment() const {
   return opts;
 }
 
-IncrementalTriangulator::Options GlobalMapperOptions::Retriangulation() const {
+IncrementalTriangulator::Options GlobalMapperOptions::Retriangulation(
+    const class Reconstruction* reconstruction) const {
   IncrementalTriangulator::Options opts = retriangulation;
+  const CameraParamBoundsMode mode = bundle_adjustment.camera_bounds.mode;
+  const bool sync_bounds =
+      mode == CameraParamBoundsMode::ON ||
+      (mode == CameraParamBoundsMode::AUTO && reconstruction != nullptr &&
+       std::any_of(reconstruction->Cameras().begin(),
+                   reconstruction->Cameras().end(),
+                   [mode](const auto& item) {
+                     return ShouldBoundCameraParams(mode, item.second.model_id);
+                   }));
+  if (sync_bounds) {
+    opts.min_focal_length_ratio =
+        bundle_adjustment.camera_bounds.min_focal_length_ratio;
+    opts.max_focal_length_ratio =
+        bundle_adjustment.camera_bounds.max_focal_length_ratio;
+    opts.max_extra_param = bundle_adjustment.camera_bounds.max_extra_param;
+  }
   if (random_seed >= 0) {
     opts.random_seed = random_seed;
   }
@@ -87,12 +130,22 @@ GlobalMapper::GlobalMapper(std::shared_ptr<const DatabaseCache> database_cache)
     : database_cache_(std::move(THROW_CHECK_NOTNULL(database_cache))) {}
 
 void GlobalMapper::BeginReconstruction(
-    const std::shared_ptr<class Reconstruction>& reconstruction) {
+    const std::shared_ptr<class Reconstruction>& reconstruction,
+    const PoseGraph* pose_graph) {
   THROW_CHECK_NOTNULL(reconstruction);
   reconstruction_ = reconstruction;
   reconstruction_->Load(*database_cache_);
-  pose_graph_ = std::make_shared<class PoseGraph>();
-  pose_graph_->Load(*database_cache_->CorrespondenceGraph());
+  if (pose_graph != nullptr) {
+    FlatHashSet<image_t> image_ids;
+    image_ids.reserve(database_cache_->NumImages());
+    for (const auto& [image_id, _] : database_cache_->Images()) {
+      image_ids.insert(image_id);
+    }
+    pose_graph_ = std::make_shared<PoseGraph>(pose_graph->Subgraph(image_ids));
+  } else {
+    pose_graph_ = std::make_shared<PoseGraph>();
+    pose_graph_->Load(*database_cache_->CorrespondenceGraph());
+  }
 }
 
 std::shared_ptr<Reconstruction> GlobalMapper::Reconstruction() const {
@@ -110,6 +163,9 @@ bool GlobalMapper::RotationAveraging(const RotationEstimatorOptions& options) {
 
   // Read pose priors from the database cache.
   const std::vector<PosePrior>& pose_priors = database_cache_->PosePriors();
+
+  MaybeEstimatePoseGraphRotationCovariances(
+      options, *database_cache_, *pose_graph_);
 
   // First pass: solve rotation averaging on all frames, then filter outlier
   // pairs by rotation error and de-register frames outside the largest
@@ -224,8 +280,12 @@ void GlobalMapper::EstablishTracks(const GlobalMapperOptions& options) {
     if (!is_consistent) continue;
 
     const size_t num_images = image_id_set.size();
-    if (num_images < static_cast<size_t>(options.track_min_num_views_per_track))
+    if (num_images <
+            static_cast<size_t>(options.track_min_num_views_per_track) ||
+        num_images >
+            static_cast<size_t>(options.track_max_num_views_per_track)) {
       continue;
+    }
 
     const point3D_t point3D_id = next_point3D_id++;
     track_lengths.emplace_back(point3D.track.Length(), point3D_id);
@@ -305,7 +365,7 @@ bool GlobalMapper::GlobalPositioning(const GlobalPositionerOptions& options,
     for (const auto& track_el : point3D.track.Elements()) {
       const auto& image = reconstruction_->Image(track_el.image_id);
       const auto& camera = *image.CameraPtr();
-      if (!camera.has_prior_focal_length) {
+      if (!camera.HasPriorFocalLength()) {
         continue;
       }
       const auto& point2D = image.Point2D(track_el.point2D_idx);
@@ -333,7 +393,7 @@ bool GlobalMapper::GlobalPositioning(const GlobalPositionerOptions& options,
 
   // Normalize the structure for numerical stability.
   // TODO: Skip normalization when position priors are used (similar to
-  // incremental mapper's !use_prior_position condition).
+  // incremental mapper's !HasMetricScale() condition).
   reconstruction_->Normalize();
 
   return true;
@@ -377,7 +437,7 @@ bool GlobalMapper::IterativeBundleAdjustment(
 
     // Normalize the structure for numerical stability.
     // TODO: Skip normalization when position priors are used (similar to
-    // incremental mapper's !use_prior_position condition).
+    // incremental mapper's !HasMetricScale() condition).
     reconstruction_->Normalize();
 
     // Report progress for this refinement iteration and stop early if
@@ -435,13 +495,17 @@ bool GlobalMapper::IterativeBundleAdjustment(
 }
 
 bool GlobalMapper::IterativeRetriangulateAndRefine(
-    const IncrementalTriangulator::Options& tri_options,
+    const IncrementalTriangulator::Options& options,
     const BundleAdjustmentOptions& ba_options,
+    double max_normalized_reproj_error,
+    double min_tri_angle_deg,
     int max_num_refinements,
     double max_refinement_change,
-    int ba_max_num_iterations,
-    double max_normalized_reproj_error,
-    double min_tri_angle_deg) {
+    int ba_max_num_iterations) {
+  THROW_CHECK_GE(max_num_refinements, 0);
+  THROW_CHECK_GE(max_refinement_change, 0.0);
+  THROW_CHECK_GE(ba_max_num_iterations, 0);
+
   // Delete all existing 3D points and re-establish 2D-3D correspondences.
   reconstruction_->DeleteAllPoints2DAndPoints3D();
 
@@ -451,30 +515,19 @@ bool GlobalMapper::IterativeRetriangulateAndRefine(
 
   // Triangulate all registered images.
   for (const auto image_id : reconstruction_->RegImageIds()) {
-    mapper.TriangulateImage(tri_options, image_id);
-  }
-
-  // Set up bundle adjustment options for colmap's incremental mapper.
-  BundleAdjustmentOptions custom_ba_options = ba_options;
-  custom_ba_options.print_summary = false;
-  if (custom_ba_options.ceres && ba_options.ceres) {
-    custom_ba_options.ceres->solver_options.num_threads =
-        ba_options.ceres->solver_options.num_threads;
-    custom_ba_options.ceres->solver_options.max_num_iterations =
-        ba_max_num_iterations;
-    custom_ba_options.ceres->solver_options.max_linear_solver_iterations = 100;
+    mapper.TriangulateImage(options, image_id);
   }
 
   // Iterative global refinement.
   IncrementalMapper::Options mapper_options;
-  mapper_options.random_seed = tri_options.random_seed;
+  mapper_options.random_seed = options.random_seed;
   mapper.IterativeGlobalRefinement(
-                                   max_num_refinements,
-                                   max_refinement_change,
-                                   mapper_options,
-                                   custom_ba_options,
-                                   tri_options,
-                                   /*normalize_reconstruction=*/true);
+      max_num_refinements,
+      max_refinement_change,
+      mapper_options,
+      RefinementBundleAdjustmentOptions(ba_options, ba_max_num_iterations),
+      options,
+      /*normalize_reconstruction=*/false);
 
   mapper.EndReconstruction(/*discard=*/false);
 
@@ -489,9 +542,18 @@ bool GlobalMapper::IterativeRetriangulateAndRefine(
     return false;
   }
 
+  obs_manager.FilterPoints3DWithLargeReprojectionError(
+      max_normalized_reproj_error,
+      reconstruction_->Point3DIds(),
+      ReprojectionErrorType::NORMALIZED);
+
+  if (!RunBundleAdjustment(ba_options, *reconstruction_)) {
+    return false;
+  }
+
   // Normalize the structure for numerical stability.
   // TODO: Skip normalization when position priors are used (similar to
-  // incremental mapper's !use_prior_position condition).
+  // incremental mapper's !HasMetricScale() condition).
   reconstruction_->Normalize();
 
   obs_manager.FilterPoints3DWithLargeReprojectionError(
@@ -593,14 +655,14 @@ bool GlobalMapper::Solve(const GlobalMapperOptions& options,
     LOG_HEADING1("Running iterative retriangulation and refinement");
     Timer run_timer;
     run_timer.Start();
-<<<<<<< HEAD
-    if (!IterativeRetriangulateAndRefine(options.Retriangulation(),
-                                         options.BundleAdjustment(),
-                                         options.retriangulation_max_refinements,
-                                         options.retriangulation_max_refinement_change,
-                                         options.retriangulation_ba_max_num_iterations,
-                                         options.max_normalized_reproj_error,
-                                         options.min_tri_angle_deg)) {
+    if (!IterativeRetriangulateAndRefine(
+            options.Retriangulation(reconstruction_.get()),
+            options.BundleAdjustment(),
+            options.max_normalized_reproj_error,
+            options.min_tri_angle_deg,
+            options.retriangulation_max_refinements,
+            options.retriangulation_max_refinement_change,
+            options.retriangulation_ba_max_num_iterations)) {
       return false;
     }
     LOG(INFO) << "Iterative retriangulation and refinement done in "

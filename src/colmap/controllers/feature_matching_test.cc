@@ -1,40 +1,18 @@
-// Copyright (c), ETH Zurich and UNC Chapel Hill.
-// All rights reserved.
-//
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are met:
-//
-//     * Redistributions of source code must retain the above copyright
-//       notice, this list of conditions and the following disclaimer.
-//
-//     * Redistributions in binary form must reproduce the above copyright
-//       notice, this list of conditions and the following disclaimer in the
-//       documentation and/or other materials provided with the distribution.
-//
-//     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-//       its contributors may be used to endorse or promote products derived
-//       from this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-// POSSIBILITY OF SUCH DAMAGE.
+// SPDX-License-Identifier: BSD-3-Clause
 
 #include "colmap/controllers/feature_matching.h"
 
 #include "colmap/feature/types.h"
 #include "colmap/retrieval/visual_index.h"
 #include "colmap/scene/synthetic.h"
+#include "colmap/util/cancellation.h"
 #include "colmap/util/testing.h"
 
+#include <chrono>
+#include <csignal>
 #include <fstream>
+#include <optional>
+#include <thread>
 
 #include <gtest/gtest.h>
 
@@ -400,6 +378,133 @@ TEST(CreateGeometricVerifier, RigVerificationWithNonTrivialFrames) {
                                synthetic_dataset_options.num_points3D,
                                /*num_expected_calibrated=*/0,
                                /*num_expected_calibrated_rig=*/15);
+}
+
+TEST(CreateGeometricVerifier, RigVerificationStopsEarly) {
+  const auto test_dir = CreateTestDir();
+  constexpr int kNumPoints3D = 25;
+
+  const auto create_rig_db = [&](const std::filesystem::path& database_path,
+                                 const int num_frames) {
+    auto database = Database::Open(database_path);
+    Reconstruction reconstruction;
+    SyntheticDatasetOptions options;
+    options.num_rigs = 1;
+    options.num_cameras_per_rig = 2;
+    options.num_frames_per_rig = num_frames;
+    options.num_points3D = kNumPoints3D;
+    options.match_config = SyntheticDatasetOptions::MatchConfig::EXHAUSTIVE;
+    options.camera_has_prior_focal_length = true;
+    SynthesizeDataset(options, &reconstruction, database.get());
+    return database;
+  };
+
+  const auto count_rig_geometries = [](const Database& database) {
+    int count = 0;
+    for (const auto& [pair_id, geom] : database.ReadTwoViewGeometries()) {
+      if (geom.config == TwoViewGeometry::CALIBRATED_RIG) {
+        ++count;
+      }
+    }
+    return count;
+  };
+
+  const ExistingMatchedPairingOptions pairing_options;
+  GeometricVerifierOptions verifier_options;
+  verifier_options.num_threads = 1;
+  verifier_options.rig_verification = true;
+  TwoViewGeometryOptions geometry_options;
+  geometry_options.min_num_inliers = 5;
+
+  // 1. Pre-start SIGINT skips rig verification completely; rerun completes it.
+  {
+    const auto database_path = test_dir / "pre_start_signal.db";
+    auto database = create_rig_db(database_path, /*num_frames=*/3);
+    {
+      ScopedSignalHandler signal_handler;
+      std::raise(SIGINT);
+      auto verifier = CreateGeometricVerifier(
+          verifier_options, pairing_options, geometry_options, database_path);
+      ASSERT_NE(verifier, nullptr);
+      verifier->Start();
+      verifier->Wait();
+    }
+    EXPECT_EQ(count_rig_geometries(*database), 0);
+
+    auto verifier = CreateGeometricVerifier(
+        verifier_options, pairing_options, geometry_options, database_path);
+    ASSERT_NE(verifier, nullptr);
+    verifier->Start();
+    verifier->Wait();
+    ExpectRigVerificationResults(*database,
+                                 kNumPoints3D,
+                                 /*num_expected_calibrated=*/3,
+                                 /*num_expected_calibrated_rig=*/12);
+  }
+
+  // 2. Stopping during the final Verify() batch skips RigVerification on exit.
+  {
+    const auto database_path = test_dir / "stop_during_verify.db";
+    auto database = create_rig_db(database_path, /*num_frames=*/3);
+    database->ClearTwoViewGeometries();
+    TwoViewGeometryOptions slow_verify_options = geometry_options;
+    slow_verify_options.ransac_options.min_num_trials = 2000;
+    auto verifier = CreateGeometricVerifier(
+        verifier_options, pairing_options, slow_verify_options, database_path);
+    ASSERT_NE(verifier, nullptr);
+    verifier->Start();
+    while (database->ReadTwoViewGeometries().empty() && verifier->IsRunning()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    verifier->Stop();
+    verifier->Wait();
+    EXPECT_EQ(database->ReadTwoViewGeometries().size(), 15);
+    EXPECT_EQ(count_rig_geometries(*database), 0);
+  }
+
+  // 3. Mid-run SIGINT and Stop() abort remaining RigVerification frame pairs.
+  for (const bool use_signal : {true, false}) {
+    const auto database_path =
+        test_dir / (use_signal ? "mid_run_signal.db" : "mid_run_stop.db");
+    auto database = create_rig_db(database_path, /*num_frames=*/4);
+    TwoViewGeometryOptions slow_rig_options = geometry_options;
+    slow_rig_options.ransac_options.min_num_trials = 200;
+
+    {
+      std::optional<ScopedSignalHandler> signal_handler;
+      if (use_signal) {
+        signal_handler.emplace();
+      }
+      auto verifier = CreateGeometricVerifier(
+          verifier_options, pairing_options, slow_rig_options, database_path);
+      ASSERT_NE(verifier, nullptr);
+      verifier->Start();
+      while (count_rig_geometries(*database) == 0 && verifier->IsRunning()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      if (use_signal) {
+        std::raise(SIGINT);
+      } else {
+        verifier->Stop();
+      }
+      verifier->Wait();
+    }
+
+    const int num_rig_geometries = count_rig_geometries(*database);
+    EXPECT_GT(num_rig_geometries, 0);
+    EXPECT_LT(num_rig_geometries, 24);
+
+    // A subsequent run completes rig verification for all inter-frame pairs.
+    auto verifier = CreateGeometricVerifier(
+        verifier_options, pairing_options, geometry_options, database_path);
+    ASSERT_NE(verifier, nullptr);
+    verifier->Start();
+    verifier->Wait();
+    ExpectRigVerificationResults(*database,
+                                 kNumPoints3D,
+                                 /*num_expected_calibrated=*/4,
+                                 /*num_expected_calibrated_rig=*/24);
+  }
 }
 
 TEST(CreateGeometricVerifier, RigVerificationWithTrivialFrames) {

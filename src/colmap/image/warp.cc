@@ -1,40 +1,16 @@
-// Copyright (c), ETH Zurich and UNC Chapel Hill.
-// All rights reserved.
-//
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are met:
-//
-//     * Redistributions of source code must retain the above copyright
-//       notice, this list of conditions and the following disclaimer.
-//
-//     * Redistributions in binary form must reproduce the above copyright
-//       notice, this list of conditions and the following disclaimer in the
-//       documentation and/or other materials provided with the distribution.
-//
-//     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-//       its contributors may be used to endorse or promote products derived
-//       from this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-// POSSIBILITY OF SUCH DAMAGE.
+// SPDX-License-Identifier: BSD-3-Clause
 
 #include "colmap/image/warp.h"
 
+#include "colmap/sensor/models.h"
 #include "colmap/util/eigen_alignment.h"
 #include "colmap/util/logging.h"
 
 #include "thirdparty/VLFeat/imopv.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <vector>
 
 #include <Eigen/Geometry>
 
@@ -53,6 +29,29 @@ float GetPixelConstantBorder(const float* data,
   }
 }
 
+// Keep this cold outer-border fallback out of the per-pixel warp loop; inlining
+// a second copy of Bitmap::InterpolateBilinear slows interior warps down.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#elif defined(_MSC_VER)
+__declspec(noinline)
+#endif
+std::optional<BitmapColor<uint8_t>> InterpolateBilinearOuterBorder(
+    const Bitmap& image, const double x, const double y) {
+  // Match nearest-neighbor support (-0.5, width - 0.5) x (-0.5, height - 0.5)
+  // by clamping the outer half-pixel strip onto the border pixel centers.
+  if (x > -0.5 && x < image.Width() - 0.5 && y > -0.5 &&
+      y < image.Height() - 0.5) {
+    if (const std::optional<BitmapColor<float>> color =
+            image.InterpolateBilinear(
+                std::clamp(x, 0.0, static_cast<double>(image.Width() - 1)),
+                std::clamp(y, 0.0, static_cast<double>(image.Height() - 1)))) {
+      return color->Cast<uint8_t>();
+    }
+  }
+  return std::nullopt;
+}
+
 template <WarpImageOptions::Interpolation interpolation>
 std::optional<BitmapColor<uint8_t>> InterpolatePixel(
     const Bitmap& image, const Eigen::Vector2d& point) {
@@ -63,9 +62,11 @@ std::optional<BitmapColor<uint8_t>> InterpolatePixel(
     return image.InterpolateNearestNeighbor(x, y);
   } else {
     static_assert(interpolation == WarpImageOptions::Interpolation::kBilinear);
-    const std::optional<BitmapColor<float>> color =
-        image.InterpolateBilinear(x, y);
-    return color ? std::make_optional(color->Cast<uint8_t>()) : std::nullopt;
+    if (const std::optional<BitmapColor<float>> color =
+            image.InterpolateBilinear(x, y)) {
+      return color->Cast<uint8_t>();
+    }
+    return InterpolateBilinearOuterBorder(image, x, y);
   }
 }
 
@@ -88,52 +89,150 @@ bool ShouldWarpDirectly(const Camera& source_camera,
   return std::min(scale_x, scale_y) >= options.direct_warp_min_scale;
 }
 
+// Unproject a scanline to normalized camera coordinates, dispatching on the
+// camera model once per row. If `img_points` is null, unprojects pixel centers
+// `(x + 0.5, y)`; otherwise unprojects `img_points[x]` where `valid[x]` holds.
+void CamFromImgRow(const Camera& camera,
+                   const double y,
+                   const int width,
+                   const Eigen::Vector2d* img_points,
+                   uint8_t* valid,
+                   Eigen::Vector2d* cam_points) {
+  const double* params = camera.params.data();
+  switch (camera.model_id) {
+#define CAMERA_MODEL_CASE(CameraModel)                                   \
+  case CameraModel::model_id:                                            \
+    if (img_points == nullptr) {                                         \
+      for (int x = 0; x < width; ++x) {                                  \
+        valid[x] = CameraModel::CamFromImg(                              \
+            params, x + 0.5, y, &cam_points[x].x(), &cam_points[x].y()); \
+      }                                                                  \
+    } else {                                                             \
+      for (int x = 0; x < width; ++x) {                                  \
+        if (valid[x]) {                                                  \
+          valid[x] = CameraModel::CamFromImg(params,                     \
+                                             img_points[x].x(),          \
+                                             img_points[x].y(),          \
+                                             &cam_points[x].x(),         \
+                                             &cam_points[x].y());        \
+        }                                                                \
+      }                                                                  \
+    }                                                                    \
+    break;
+
+    CAMERA_MODEL_SWITCH_CASES
+
+#undef CAMERA_MODEL_CASE
+  }
+}
+
+// Project normalized camera coordinates (u, v, 1) along a scanline to image
+// coordinates, dispatching on the camera model once per row.
+void ImgFromCamRow(const Camera& camera,
+                   const int width,
+                   const Eigen::Vector2d* cam_points,
+                   uint8_t* valid,
+                   Eigen::Vector2d* img_points) {
+  const double* params = camera.params.data();
+  switch (camera.model_id) {
+#define CAMERA_MODEL_CASE(CameraModel)                          \
+  case CameraModel::model_id:                                   \
+    for (int x = 0; x < width; ++x) {                           \
+      if (valid[x]) {                                           \
+        valid[x] = CameraModel::ImgFromCam(params,              \
+                                           cam_points[x].x(),   \
+                                           cam_points[x].y(),   \
+                                           1.0,                 \
+                                           &img_points[x].x(),  \
+                                           &img_points[x].y()); \
+      }                                                         \
+    }                                                           \
+    break;
+
+    CAMERA_MODEL_SWITCH_CASES
+
+#undef CAMERA_MODEL_CASE
+  }
+}
+
 template <WarpImageOptions::Interpolation interpolation>
-void WarpImageBetweenCamerasImpl(const WarpImageOptions& options,
-                                 const Camera& source_camera,
-                                 const Camera& target_camera,
-                                 const Bitmap& source_image,
-                                 Bitmap* target_image) {
+void WarpBetweenCamerasImpl(const WarpImageOptions& options,
+                            const Eigen::Matrix3d* H,
+                            const Camera& source_camera,
+                            const Camera& target_camera,
+                            const Bitmap& source_image,
+                            Bitmap* target_image) {
   THROW_CHECK_EQ(source_camera.width, source_image.Width());
   THROW_CHECK_EQ(source_camera.height, source_image.Height());
   THROW_CHECK_NOTNULL(target_image);
+  THROW_CHECK_EQ(source_camera.params.size(),
+                 CameraModelNumParams(source_camera.model_id));
+  THROW_CHECK_EQ(target_camera.params.size(),
+                 CameraModelNumParams(target_camera.model_id));
 
   const bool warp_directly =
       ShouldWarpDirectly(source_camera, target_camera, options);
   Camera warp_target_camera = target_camera;
-  if (!warp_directly) {
+  Eigen::Matrix3d warp_H;
+  if (H != nullptr) {
+    warp_H = *H;
+    if (!warp_directly) {
+      // The intermediate image is at source resolution, but H maps pixels in
+      // the target camera's coordinate system.
+      const Eigen::Vector3d target_from_intermediate_scale(
+          static_cast<double>(target_camera.width) /
+              static_cast<double>(source_camera.width),
+          static_cast<double>(target_camera.height) /
+              static_cast<double>(source_camera.height),
+          1.0);
+      warp_H = *H * target_from_intermediate_scale.asDiagonal();
+    }
+  } else if (!warp_directly) {
     warp_target_camera.Rescale(source_camera.width, source_camera.height);
   }
+  // Bitmap zero-initializes its buffer, so pixels skipped below remain black.
   *target_image = Bitmap(static_cast<int>(warp_directly ? target_camera.width
                                                         : source_camera.width),
                          static_cast<int>(warp_directly ? target_camera.height
                                                         : source_camera.height),
                          source_image.IsRGB());
 
-  Eigen::Vector2d image_point;
-  for (int y = 0; y < target_image->Height(); ++y) {
-    image_point.y() = y + 0.5;
-    for (int x = 0; x < target_image->Width(); ++x) {
-      image_point.x() = x + 0.5;
-
-      // Camera models assume that the upper left pixel center is (0.5, 0.5).
-      const std::optional<Eigen::Vector2d> cam_point =
-          warp_target_camera.CamFromImg(image_point);
-      if (!cam_point) {
-        target_image->SetPixel(x, y, BitmapColor<uint8_t>(0));
+  const int width = target_image->Width();
+  const int height = target_image->Height();
+  std::vector<Eigen::Vector2d> img_points(width);
+  std::vector<Eigen::Vector2d> cam_points(width);
+  std::vector<uint8_t> valid(width);
+  for (int y = 0; y < height; ++y) {
+    // Camera models assume that the upper left pixel center is (0.5, 0.5).
+    const double y_center = y + 0.5;
+    if (H != nullptr) {
+      for (int x = 0; x < width; ++x) {
+        const Eigen::Vector3d warped_point =
+            warp_H * Eigen::Vector3d(x + 0.5, y_center, 1.0);
+        valid[x] = warped_point.z() != 0;
+        if (valid[x]) {
+          img_points[x] = warped_point.hnormalized();
+        }
+      }
+    }
+    CamFromImgRow(warp_target_camera,
+                  y_center,
+                  width,
+                  H != nullptr ? img_points.data() : nullptr,
+                  valid.data(),
+                  cam_points.data());
+    ImgFromCamRow(source_camera,
+                  width,
+                  cam_points.data(),
+                  valid.data(),
+                  img_points.data());
+    for (int x = 0; x < width; ++x) {
+      if (!valid[x]) {
         continue;
       }
-
-      const std::optional<Eigen::Vector2d> source_point =
-          source_camera.ImgFromCam(cam_point->homogeneous());
-
-      const auto color = source_point ? InterpolatePixel<interpolation>(
-                                            source_image, *source_point)
-                                      : std::nullopt;
-      if (color) {
+      if (const auto color =
+              InterpolatePixel<interpolation>(source_image, img_points[x])) {
         target_image->SetPixel(x, y, *color);
-      } else {
-        target_image->SetPixel(x, y, BitmapColor<uint8_t>(0));
       }
     }
   }
@@ -143,6 +242,25 @@ void WarpImageBetweenCamerasImpl(const WarpImageOptions& options,
   }
 }
 
+void WarpBetweenCameras(const WarpImageOptions& options,
+                        const Eigen::Matrix3d* H,
+                        const Camera& source_camera,
+                        const Camera& target_camera,
+                        const Bitmap& source_image,
+                        Bitmap* target_image) {
+  switch (options.interpolation) {
+    case WarpImageOptions::Interpolation::kNearestNeighbor:
+      return WarpBetweenCamerasImpl<
+          WarpImageOptions::Interpolation::kNearestNeighbor>(
+          options, H, source_camera, target_camera, source_image, target_image);
+    case WarpImageOptions::Interpolation::kBilinear:
+      return WarpBetweenCamerasImpl<WarpImageOptions::Interpolation::kBilinear>(
+          options, H, source_camera, target_camera, source_image, target_image);
+  }
+  LOG(FATAL_THROW) << "Invalid warp image interpolation mode: "
+                   << static_cast<int>(options.interpolation);
+}
+
 }  // namespace
 
 void WarpImageBetweenCameras(const WarpImageOptions& options,
@@ -150,18 +268,12 @@ void WarpImageBetweenCameras(const WarpImageOptions& options,
                              const Camera& target_camera,
                              const Bitmap& source_image,
                              Bitmap* target_image) {
-  switch (options.interpolation) {
-    case WarpImageOptions::Interpolation::kNearestNeighbor:
-      return WarpImageBetweenCamerasImpl<
-          WarpImageOptions::Interpolation::kNearestNeighbor>(
-          options, source_camera, target_camera, source_image, target_image);
-    case WarpImageOptions::Interpolation::kBilinear:
-      return WarpImageBetweenCamerasImpl<
-          WarpImageOptions::Interpolation::kBilinear>(
-          options, source_camera, target_camera, source_image, target_image);
-  }
-  LOG(FATAL_THROW) << "Invalid warp image interpolation mode: "
-                   << static_cast<int>(options.interpolation);
+  WarpBetweenCameras(options,
+                     /*H=*/nullptr,
+                     source_camera,
+                     target_camera,
+                     source_image,
+                     target_image);
 }
 
 void WarpImageWithHomography(const Eigen::Matrix3d& H,
@@ -180,76 +292,16 @@ void WarpImageWithHomography(const Eigen::Matrix3d& H,
 
       const Eigen::Vector2d source_pixel = (H * target_pixel).hnormalized();
 
-      if (const auto color = source_image.InterpolateBilinear(
-              source_pixel.x() - 0.5, source_pixel.y() - 0.5)) {
-        target_image->SetPixel(x, y, color->Cast<uint8_t>());
-      } else {
-        target_image->SetPixel(x, y, BitmapColor<uint8_t>(0));
-      }
-    }
-  }
-}
-
-namespace {
-
-template <WarpImageOptions::Interpolation interpolation>
-void WarpImageWithHomographyBetweenCamerasImpl(const WarpImageOptions& options,
-                                               const Eigen::Matrix3d& H,
-                                               const Camera& source_camera,
-                                               const Camera& target_camera,
-                                               const Bitmap& source_image,
-                                               Bitmap* target_image) {
-  THROW_CHECK_EQ(source_camera.width, source_image.Width());
-  THROW_CHECK_EQ(source_camera.height, source_image.Height());
-  THROW_CHECK_NOTNULL(target_image);
-
-  const bool warp_directly =
-      ShouldWarpDirectly(source_camera, target_camera, options);
-  *target_image = Bitmap(static_cast<int>(warp_directly ? target_camera.width
-                                                        : source_camera.width),
-                         static_cast<int>(warp_directly ? target_camera.height
-                                                        : source_camera.height),
-                         source_image.IsRGB());
-
-  Eigen::Vector3d image_point(0, 0, 1);
-  for (int y = 0; y < target_image->Height(); ++y) {
-    image_point.y() = y + 0.5;
-    for (int x = 0; x < target_image->Width(); ++x) {
-      image_point.x() = x + 0.5;
-
-      // Camera models assume that the upper left pixel center is (0.5, 0.5).
-      const Eigen::Vector3d warped_point = H * image_point;
-      if (warped_point.z() == 0) {
-        continue;
-      }
-
-      const std::optional<Eigen::Vector2d> cam_point =
-          target_camera.CamFromImg(warped_point.hnormalized());
-      if (!cam_point) {
-        target_image->SetPixel(x, y, BitmapColor<uint8_t>(0));
-        continue;
-      }
-
-      const std::optional<Eigen::Vector2d> source_point =
-          source_camera.ImgFromCam(cam_point->homogeneous());
-
-      const auto color = source_point ? InterpolatePixel<interpolation>(
-                                            source_image, *source_point)
-                                      : std::nullopt;
-      if (color) {
+      if (const auto color =
+              InterpolatePixel<WarpImageOptions::Interpolation::kBilinear>(
+                  source_image, source_pixel)) {
         target_image->SetPixel(x, y, *color);
       } else {
         target_image->SetPixel(x, y, BitmapColor<uint8_t>(0));
       }
     }
   }
-
-  if (!warp_directly) {
-    target_image->Rescale(target_camera.width, target_camera.height);
-  }
 }
-
-}  // namespace
 
 void WarpImageWithHomographyBetweenCameras(const WarpImageOptions& options,
                                            const Eigen::Matrix3d& H,
@@ -257,18 +309,8 @@ void WarpImageWithHomographyBetweenCameras(const WarpImageOptions& options,
                                            const Camera& target_camera,
                                            const Bitmap& source_image,
                                            Bitmap* target_image) {
-  switch (options.interpolation) {
-    case WarpImageOptions::Interpolation::kNearestNeighbor:
-      return WarpImageWithHomographyBetweenCamerasImpl<
-          WarpImageOptions::Interpolation::kNearestNeighbor>(
-          options, H, source_camera, target_camera, source_image, target_image);
-    case WarpImageOptions::Interpolation::kBilinear:
-      return WarpImageWithHomographyBetweenCamerasImpl<
-          WarpImageOptions::Interpolation::kBilinear>(
-          options, H, source_camera, target_camera, source_image, target_image);
-  }
-  LOG(FATAL_THROW) << "Invalid warp image interpolation mode: "
-                   << static_cast<int>(options.interpolation);
+  WarpBetweenCameras(
+      options, &H, source_camera, target_camera, source_image, target_image);
 }
 
 void ResampleImageBilinear(const float* data,

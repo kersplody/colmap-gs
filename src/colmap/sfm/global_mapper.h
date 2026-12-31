@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
 #pragma once
 
 #include "colmap/estimators/bundle_adjustment_ceres.h"
@@ -39,14 +41,15 @@ struct GlobalMapperOptions {
     options.min_track_length = 3;
     options.print_summary = false;
     if (options.ceres) {
-      options.ceres->loss_function_type =
-          CeresBundleAdjustmentOptions::LossFunctionType::HUBER;
+      options.ceres->loss_function_type = CeresLossFunctionType::HUBER;
       options.ceres->use_gpu = true;
       // TODO: Investigate whether disabling auto solver selection and using
       // explicit SPARSE_SCHUR is necessary for global SfM, or if we can just
       // rely on COLMAP's auto selection.
       options.ceres->auto_select_solver_type = false;
       options.ceres->solver_options.function_tolerance = 1e-5;
+      options.ceres->solver_options.gradient_tolerance = 1e-10;
+      options.ceres->solver_options.parameter_tolerance = 1e-8;
       options.ceres->solver_options.max_num_iterations = 200;
       options.ceres->solver_options.linear_solver_type = ceres::SPARSE_SCHUR;
     }
@@ -67,6 +70,8 @@ struct GlobalMapperOptions {
   int track_required_tracks_per_view = std::numeric_limits<int>::max();
   // Minimum number of views per track.
   int track_min_num_views_per_track = 3;
+  // Maximum number of views per track. Longer tracks are discarded.
+  int track_max_num_views_per_track = 100;
   // Maximum total number of tracks to establish. Tracks are selected in order
   // of decreasing length, so the longest tracks are kept. Use this to bound
   // memory usage on large datasets. By default, there is no limit.
@@ -83,6 +88,9 @@ struct GlobalMapperOptions {
 
   // Control the number of iterations for bundle adjustment.
   int ba_num_iterations = 3;
+
+  // Limits for the iterative refinement after retriangulation. These do
+  // not affect the initial or final bundle adjustments.
   int retriangulation_max_refinements = 5;
   double retriangulation_max_refinement_change = 0.0005;
   int retriangulation_ba_max_num_iterations = 50;
@@ -109,7 +117,8 @@ struct GlobalMapperOptions {
   RotationEstimatorOptions RotationAveraging() const;
   GlobalPositionerOptions GlobalPositioning() const;
   BundleAdjustmentOptions BundleAdjustment() const;
-  IncrementalTriangulator::Options Retriangulation() const;
+  IncrementalTriangulator::Options Retriangulation(
+      const Reconstruction* reconstruction = nullptr) const;
 };
 
 class GlobalMapper {
@@ -117,9 +126,13 @@ class GlobalMapper {
   explicit GlobalMapper(std::shared_ptr<const DatabaseCache> database_cache);
 
   // Prepare the mapper for a new reconstruction. This will initialize the
-  // reconstruction and view graph from the database.
+  // reconstruction from the database and the pose graph from the database or,
+  // if pose_graph is given, from its subgraph between the images of the
+  // database cache. The latter lets callers provide precomputed edge data, such
+  // as rotation covariances.
   void BeginReconstruction(
-      const std::shared_ptr<Reconstruction>& reconstruction);
+      const std::shared_ptr<Reconstruction>& reconstruction,
+      const PoseGraph* pose_graph = nullptr);
 
   // Run the global SfM pipeline. The optional `on_progress` callback is invoked
   // after global positioning, after each bundle-adjustment iteration, and after
@@ -153,13 +166,13 @@ class GlobalMapper {
 
   // Iteratively retriangulate tracks and refine to improve structure.
   bool IterativeRetriangulateAndRefine(
-      const IncrementalTriangulator::Options& tri_options,
+      const IncrementalTriangulator::Options& options,
       const BundleAdjustmentOptions& ba_options,
-      int max_num_refinements,
-      double max_refinement_change,
-      int ba_max_num_iterations,
       double max_normalized_reproj_error,
-      double min_tri_angle_deg);
+      double min_tri_angle_deg,
+      int max_num_refinements = 5,
+      double max_refinement_change = 0.0005,
+      int ba_max_num_iterations = 50);
 
   // Getter functions.
   std::shared_ptr<class Reconstruction> Reconstruction() const;

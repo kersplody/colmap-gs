@@ -1,31 +1,4 @@
-// Copyright (c), ETH Zurich and UNC Chapel Hill.
-// All rights reserved.
-//
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are met:
-//
-//     * Redistributions of source code must retain the above copyright
-//       notice, this list of conditions and the following disclaimer.
-//
-//     * Redistributions in binary form must reproduce the above copyright
-//       notice, this list of conditions and the following disclaimer in the
-//       documentation and/or other materials provided with the distribution.
-//
-//     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-//       its contributors may be used to endorse or promote products derived
-//       from this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-// POSSIBILITY OF SUCH DAMAGE.
+// SPDX-License-Identifier: BSD-3-Clause
 
 #pragma once
 
@@ -33,8 +6,11 @@
 #include "colmap/util/cudacc.h"
 #include "colmap/util/endian.h"
 #include "colmap/util/logging.h"
+#include "colmap/util/string.h"
 
+#include <algorithm>
 #include <fstream>
+#include <utility>
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #include "colmap/mvs/cuda_flip.h"
@@ -154,6 +130,10 @@ class GpuMat {
   void Write(const std::filesystem::path& path, const size_t slice);
 
  protected:
+  // Construct with caller-allocated device memory and explicit row pitch.
+  // Takes ownership of array_ptr and releases it via cudaFree in ~GpuMat().
+  GpuMat(T* array_ptr, size_t pitch, size_t width, size_t height, size_t depth);
+
   void ComputeCudaConfig();
 
   const static size_t kBlockDimX = 32;
@@ -162,12 +142,32 @@ class GpuMat {
   T* array_ptr_;
 
   size_t pitch_;
-  const size_t width_;
-  const size_t height_;
+  size_t width_;
+  size_t height_;
   const size_t depth_;
 
   dim3 blockSize_;
   dim3 gridSize_;
+};
+
+// A GpuMat whose width and height can be swapped in place without reallocating.
+// Allocates enough pitched memory to hold either orientation.
+template <typename T>
+class GpuMatDualShape : public GpuMat<T> {
+ public:
+  GpuMatDualShape(const size_t width,
+                  const size_t height,
+                  const size_t depth = 1);
+
+  // Swap width and height without reallocating. The contents become undefined.
+  void SwapDimensions();
+
+ private:
+  // Rows start at multiples of this number of bytes.
+  static constexpr size_t kPitchAlignment = 512;
+
+  static size_t ComputePitch(size_t width);
+  static T* Allocate(size_t width, size_t height, size_t depth);
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -181,11 +181,64 @@ class GpuMat {
 
 template <typename T>
 GpuMat<T>::GpuMat(const size_t width, const size_t height, const size_t depth)
-    : array_ptr_(nullptr), width_(width), height_(height), depth_(depth) {
+    : array_ptr_(nullptr),
+      pitch_(0),
+      width_(width),
+      height_(height),
+      depth_(depth) {
   CUDA_SAFE_CALL(cudaMallocPitch(
       (void**)&array_ptr_, &pitch_, width_ * sizeof(T), height_ * depth_));
 
   ComputeCudaConfig();
+}
+
+template <typename T>
+GpuMat<T>::GpuMat(T* array_ptr,
+                  const size_t pitch,
+                  const size_t width,
+                  const size_t height,
+                  const size_t depth)
+    : array_ptr_(array_ptr),
+      pitch_(pitch),
+      width_(width),
+      height_(height),
+      depth_(depth) {
+  ComputeCudaConfig();
+}
+
+template <typename T>
+GpuMatDualShape<T>::GpuMatDualShape(const size_t width,
+                                    const size_t height,
+                                    const size_t depth)
+    : GpuMat<T>(Allocate(width, height, depth),
+                ComputePitch(width),
+                width,
+                height,
+                depth) {}
+
+template <typename T>
+size_t GpuMatDualShape<T>::ComputePitch(const size_t width) {
+  return (width * sizeof(T) + kPitchAlignment - 1) / kPitchAlignment *
+         kPitchAlignment;
+}
+
+template <typename T>
+T* GpuMatDualShape<T>::Allocate(const size_t width,
+                                const size_t height,
+                                const size_t depth) {
+  // Large enough for both orientations, see SwapDimensions().
+  const size_t num_slice_bytes =
+      std::max(ComputePitch(width) * height, ComputePitch(height) * width);
+  T* array_ptr = nullptr;
+  CUDA_SAFE_CALL(cudaMalloc((void**)&array_ptr, num_slice_bytes * depth));
+  return array_ptr;
+}
+
+template <typename T>
+void GpuMatDualShape<T>::SwapDimensions() {
+  std::swap(this->width_, this->height_);
+  this->pitch_ = ComputePitch(this->width_);
+  this->ComputeCudaConfig();
 }
 
 template <typename T>
@@ -263,6 +316,7 @@ template <typename T>
 void GpuMat<T>::Read(const std::filesystem::path& path) {
   std::fstream text_file(path, std::ios::in | std::ios::binary);
   THROW_CHECK(text_file.is_open()) << "Could not open " << path;
+  SetFullPrecTextStream(text_file);
 
   size_t width;
   size_t height;
@@ -294,6 +348,7 @@ void GpuMat<T>::Write(const std::filesystem::path& path) {
 
   std::fstream text_file(path, std::ios::out);
   THROW_CHECK(text_file.is_open()) << "Could not open " << path;
+  SetFullPrecTextStream(text_file);
   text_file << width_ << "&" << height_ << "&" << depth_ << "&";
   text_file.close();
 
@@ -318,6 +373,7 @@ void GpuMat<T>::Write(const std::filesystem::path& path, const size_t slice) {
 
   std::fstream text_file(path, std::ios::out);
   THROW_CHECK(text_file.is_open()) << "Could not open " << path;
+  SetFullPrecTextStream(text_file);
   text_file << width_ << "&" << height_ << "&" << 1 << "&";
   text_file.close();
 

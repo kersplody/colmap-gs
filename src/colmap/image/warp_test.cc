@@ -1,35 +1,12 @@
-// Copyright (c), ETH Zurich and UNC Chapel Hill.
-// All rights reserved.
-//
-// Redistribution and use in source and binary forms, with or without
-// modification, are permitted provided that the following conditions are met:
-//
-//     * Redistributions of source code must retain the above copyright
-//       notice, this list of conditions and the following disclaimer.
-//
-//     * Redistributions in binary form must reproduce the above copyright
-//       notice, this list of conditions and the following disclaimer in the
-//       documentation and/or other materials provided with the distribution.
-//
-//     * Neither the name of ETH Zurich and UNC Chapel Hill nor the names of
-//       its contributors may be used to endorse or promote products derived
-//       from this software without specific prior written permission.
-//
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
-// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
-// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
-// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
-// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
-// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
-// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
-// POSSIBILITY OF SUCH DAMAGE.
+// SPDX-License-Identifier: BSD-3-Clause
 
 #include "colmap/image/warp.h"
 
 #include "colmap/math/random.h"
+
+#include <algorithm>
+#include <stdexcept>
+#include <tuple>
 
 #include <gtest/gtest.h>
 
@@ -66,31 +43,13 @@ WarpImageOptions DirectWarpMinScaleOptions(const double min_scale) {
   return options;
 }
 
-// Check that the two bitmaps are equal, ignoring a 1px boundary.
-void CheckBitmapsEqual(const Bitmap& bitmap1, const Bitmap& bitmap2) {
-  ASSERT_EQ(bitmap1.IsGrey(), bitmap2.IsGrey());
-  ASSERT_EQ(bitmap1.IsRGB(), bitmap2.IsRGB());
-  ASSERT_EQ(bitmap1.Width(), bitmap2.Width());
-  ASSERT_EQ(bitmap1.Height(), bitmap2.Height());
-  for (int x = 1; x < bitmap1.Width() - 1; ++x) {
-    for (int y = 1; y < bitmap1.Height() - 1; ++y) {
-      const auto color1 = bitmap1.GetPixel(x, y);
-      const auto color2 = bitmap2.GetPixel(x, y);
-      ASSERT_TRUE(color1.has_value());
-      ASSERT_TRUE(color2.has_value());
-      EXPECT_EQ(*color1, *color2);
-    }
-  }
-}
-
-// Check that the two bitmaps are equal, ignoring a 1px boundary.
 void CheckBitmapsTransposed(const Bitmap& bitmap1, const Bitmap& bitmap2) {
   ASSERT_EQ(bitmap1.IsGrey(), bitmap2.IsGrey());
   ASSERT_EQ(bitmap1.IsRGB(), bitmap2.IsRGB());
   ASSERT_EQ(bitmap1.Width(), bitmap2.Width());
   ASSERT_EQ(bitmap1.Height(), bitmap2.Height());
-  for (int x = 1; x < bitmap1.Width() - 1; ++x) {
-    for (int y = 1; y < bitmap1.Height() - 1; ++y) {
+  for (int x = 0; x < bitmap1.Width(); ++x) {
+    for (int y = 0; y < bitmap1.Height(); ++y) {
       const auto color1 = bitmap1.GetPixel(x, y);
       const auto color2 = bitmap2.GetPixel(y, x);
       ASSERT_TRUE(color1.has_value());
@@ -103,21 +62,80 @@ void CheckBitmapsTransposed(const Bitmap& bitmap1, const Bitmap& bitmap2) {
 }  // namespace
 
 TEST(Warp, IdenticalCameras) {
-  const Camera camera =
-      Camera::CreateFromModelId(1, CameraModelId::kPinhole, 1, 100, 100);
-  const Bitmap source_image_gray = GenerateRandomBitmap(100, 100, false);
-  Bitmap target_image_gray;
-  WarpImageBetweenCameras(WarpImageOptions(),
-                          camera,
-                          camera,
-                          source_image_gray,
-                          &target_image_gray);
-  CheckBitmapsEqual(source_image_gray, target_image_gray);
-  const Bitmap source_image_rgb = GenerateRandomBitmap(100, 100, true);
-  Bitmap target_image_rgb;
+  for (const auto& [w, h] :
+       std::initializer_list<std::pair<int, int>>{{4, 3}, {1, 1}}) {
+    const Camera target =
+        Camera::CreateFromModelId(1, CameraModelId::kPinhole, 500.37, w, h);
+    for (const auto model : {CameraModelId::kSimplePinhole,
+                             CameraModelId::kPinhole,
+                             CameraModelId::kSimpleRadial}) {
+      const Camera source = Camera::CreateFromModelId(1, model, 500.37, w, h);
+      for (const bool as_rgb : {false, true}) {
+        const Bitmap image = GenerateRandomBitmap(w, h, as_rgb);
+        Bitmap warped;
+        WarpImageBetweenCameras(
+            WarpImageOptions(), source, target, image, &warped);
+        CheckBitmapsExactlyEqual(image, warped);
+      }
+    }
+  }
+
+  // Downsampling below direct_warp_min_scale warps at source resolution before
+  // resizing; border pixels must not turn black and darken the downsampled
+  // edges.
+  const Camera full_cam =
+      Camera::CreateFromModelId(1, CameraModelId::kPinhole, 20, 20, 20);
+  Camera small_cam = full_cam;
+  small_cam.Rescale(8, 8);
+  Bitmap uniform_image(20, 20, false);
+  uniform_image.Fill(BitmapColor<uint8_t>(200));
+  Bitmap downsampled;
   WarpImageBetweenCameras(
-      WarpImageOptions(), camera, camera, source_image_rgb, &target_image_rgb);
-  CheckBitmapsEqual(source_image_rgb, target_image_rgb);
+      WarpImageOptions(), full_cam, small_cam, uniform_image, &downsampled);
+  Bitmap expected(8, 8, false);
+  expected.Fill(BitmapColor<uint8_t>(200));
+  CheckBitmapsExactlyEqual(expected, downsampled);
+}
+
+TEST(Warp, BilinearOuterBorderClamping) {
+  Bitmap src(2, 2, /*as_rgb=*/false);
+  src.RowMajorData() = {20, 60, 100, 140};
+
+  // Exact half-pixel ties return black; outer strips clamp to edge pixels and
+  // interpolate along the unclamped axis.
+  for (const auto& [sx, sy, expected] :
+       std::initializer_list<std::tuple<double, double, uint8_t>>{
+           {-0.5, 0.0, 0},
+           {-0.25, 0.0, 20},
+           {-0.25, 0.5, 60},
+           {0.0, -0.5, 0},
+           {0.5, -0.25, 40},
+           {1.0, 1.0, 140},
+           {1.25, 0.5, 100},
+           {1.5, 0.0, 0},
+           {0.5, 1.25, 120},
+           {0.0, 1.5, 0}}) {
+    Eigen::Matrix3d H = Eigen::Matrix3d::Identity();
+    H(0, 2) = sx;
+    H(1, 2) = sy;
+    Bitmap dst(1, 1, /*as_rgb=*/false);
+    WarpImageWithHomography(H, src, &dst);
+    EXPECT_EQ(dst.GetPixel(0, 0)->r, expected);
+  }
+
+  // Non-finite homography translations return black for both modes.
+  const Camera cam =
+      Camera::CreateFromModelId(1, CameraModelId::kPinhole, 1, 2, 2);
+  Eigen::Matrix3d H_nan = Eigen::Matrix3d::Identity();
+  H_nan(0, 2) = std::numeric_limits<double>::quiet_NaN();
+  for (const auto mode : {WarpImageOptions::Interpolation::kBilinear,
+                          WarpImageOptions::Interpolation::kNearestNeighbor}) {
+    WarpImageOptions options;
+    options.interpolation = mode;
+    Bitmap out;
+    WarpImageWithHomographyBetweenCameras(options, H_nan, cam, cam, src, &out);
+    EXPECT_EQ(out.GetPixel(0, 0)->r, 0);
+  }
 }
 
 TEST(Warp, DirectWarpMinScale) {
@@ -181,6 +199,21 @@ TEST(Warp, DirectWarpMinScale) {
                                            target_camera,
                                            source_image,
                                            &default_image));
+
+  target_camera.params = {1.0};
+  EXPECT_THROW(WarpImageBetweenCameras(WarpImageOptions(),
+                                       source_camera,
+                                       target_camera,
+                                       source_image,
+                                       &default_image),
+               std::invalid_argument);
+  EXPECT_THROW(WarpImageBetweenCameras(WarpImageOptions(),
+                                       target_camera,
+                                       source_camera,
+                                       Bitmap(95, 49, true),
+                                       &default_image),
+               std::invalid_argument);
+  EXPECT_EQ(default_image.Width(), 95);
 }
 
 TEST(Warp, Interpolation) {
@@ -235,9 +268,8 @@ TEST(Warp, ShiftedCameras) {
         EXPECT_EQ(*color, BitmapColor<uint8_t>(0));
       } else {
         const auto source_color = source_image_gray.GetPixel(x + 50, y);
-        if (source_color && *color != BitmapColor<uint8_t>(0)) {
-          EXPECT_EQ(*color, *source_color);
-        }
+        ASSERT_TRUE(source_color.has_value());
+        EXPECT_EQ(*color, *source_color);
       }
     }
   }
@@ -248,13 +280,13 @@ TEST(Warp, WarpImageWithHomographyIdentity) {
   Bitmap target_image_gray(100, 100, false);
   WarpImageWithHomography(
       Eigen::Matrix3d::Identity(), source_image_gray, &target_image_gray);
-  CheckBitmapsEqual(source_image_gray, target_image_gray);
+  CheckBitmapsExactlyEqual(source_image_gray, target_image_gray);
 
   const Bitmap source_image_rgb = GenerateRandomBitmap(100, 100, true);
   Bitmap target_image_rgb(100, 100, true);
   WarpImageWithHomography(
       Eigen::Matrix3d::Identity(), source_image_rgb, &target_image_rgb);
-  CheckBitmapsEqual(source_image_rgb, target_image_rgb);
+  CheckBitmapsExactlyEqual(source_image_rgb, target_image_rgb);
 }
 
 TEST(Warp, WarpImageWithHomographyTransposed) {
@@ -283,7 +315,7 @@ TEST(Warp, WarpImageWithHomographyBetweenCamerasIdentity) {
                                         camera,
                                         source_image_gray,
                                         &target_image_gray);
-  CheckBitmapsEqual(source_image_gray, target_image_gray);
+  CheckBitmapsExactlyEqual(source_image_gray, target_image_gray);
 
   const Bitmap source_image_rgb = GenerateRandomBitmap(100, 100, true);
   Bitmap target_image_rgb;
@@ -293,7 +325,7 @@ TEST(Warp, WarpImageWithHomographyBetweenCamerasIdentity) {
                                         camera,
                                         source_image_rgb,
                                         &target_image_rgb);
-  CheckBitmapsEqual(source_image_rgb, target_image_rgb);
+  CheckBitmapsExactlyEqual(source_image_rgb, target_image_rgb);
 }
 
 TEST(Warp, HomographyDirectWarpMinScale) {
@@ -350,6 +382,76 @@ TEST(Warp, HomographyDirectWarpMinScale) {
                                             target_camera,
                                             source_image,
                                             &default_image));
+}
+
+TEST(Warp, HomographyDownsamplingIdentity) {
+  const Camera source_camera =
+      Camera::CreateFromModelId(1, CameraModelId::kPinhole, 100, 100, 80);
+  const Bitmap source_image = GenerateRandomBitmap(100, 80, true);
+  for (const size_t height : {20, 32}) {
+    Camera target_camera = source_camera;
+    target_camera.Rescale(40, height);
+    for (const auto interpolation :
+         {WarpImageOptions::Interpolation::kNearestNeighbor,
+          WarpImageOptions::Interpolation::kBilinear}) {
+      WarpImageOptions options;
+      options.interpolation = interpolation;
+      Bitmap expected;
+      WarpImageBetweenCameras(
+          options, source_camera, target_camera, source_image, &expected);
+      Bitmap actual;
+      WarpImageWithHomographyBetweenCameras(options,
+                                            Eigen::Matrix3d::Identity(),
+                                            source_camera,
+                                            target_camera,
+                                            source_image,
+                                            &actual);
+      CheckBitmapsExactlyEqual(expected, actual);
+    }
+  }
+}
+
+TEST(Warp, HomographyDownsamplingCoordinates) {
+  const Camera source_camera =
+      Camera::CreateFromModelId(1, CameraModelId::kPinhole, 100, 100, 80);
+  Bitmap source_image(100, 80, false);
+  for (int y = 0; y < source_image.Height(); ++y) {
+    for (int x = 0; x < source_image.Width(); ++x) {
+      source_image.SetPixel(x, y, BitmapColor<uint8_t>(x + y));
+    }
+  }
+  for (const size_t height : {20, 32}) {
+    Camera target_camera = source_camera;
+    target_camera.Rescale(40, height);
+    for (const double perspective : {0.0, 0.001}) {
+      Eigen::Matrix3d H;
+      H << 1, 0.1, 2.5, -0.1, 1, 1.25, perspective, 0, 1;
+      Bitmap direct_image;
+      WarpImageWithHomographyBetweenCameras(DirectWarpMinScaleOptions(0.0),
+                                            H,
+                                            source_camera,
+                                            target_camera,
+                                            source_image,
+                                            &direct_image);
+      Bitmap resized_image;
+      WarpImageWithHomographyBetweenCameras(WarpImageOptions(),
+                                            H,
+                                            source_camera,
+                                            target_camera,
+                                            source_image,
+                                            &resized_image);
+      // Only compare the interior: resampling near the borders differs
+      // between the direct and resize paths, and more so on the right where
+      // H shifts samples out of bounds.
+      for (int y = 4; y < resized_image.Height() - 4; ++y) {
+        for (int x = 4; x < resized_image.Width() - 8; ++x) {
+          EXPECT_NEAR(direct_image.GetPixel(x, y)->r,
+                      resized_image.GetPixel(x, y)->r,
+                      2);
+        }
+      }
+    }
+  }
 }
 
 TEST(Warp, HomographyInterpolation) {
@@ -472,6 +574,135 @@ TEST(Warp, DownsampleImage) {
   EXPECT_NEAR(downsampled[1], 4.66086388, 1e-3);
   EXPECT_NEAR(downsampled[2], 10.3391361, 1e-3);
   EXPECT_NEAR(downsampled[3], 12.2318935, 1e-3);
+}
+
+TEST(Warp, CameraModelsMatchPerPixelProjection) {
+  const Bitmap source_image = GenerateRandomBitmap(37, 29, /*as_rgb=*/true);
+  const auto make_cam =
+      [](CameraModelId model, size_t w, size_t h, double extra = 0.0) {
+        Camera cam = Camera::CreateFromModelId(1, model, 20.0, w, h);
+        if (!cam.ExtraParamsIdxs().empty()) {
+          cam.params.at(cam.ExtraParamsIdxs()[0]) = extra;
+        }
+        return cam;
+      };
+  Camera pinhole_tgt = make_cam(CameraModelId::kPinhole, 31, 23);
+  pinhole_tgt.SetFocalLengthY(19.1);
+  pinhole_tgt.SetPrincipalPointX(14.0);
+
+  Eigen::Matrix3d H;
+  // Exact dyadic rationals so column x = 10 hits warped.z() == 0 with or
+  // without FMA contraction (-0.125 * 10.5 + 1.3125 == 0).
+  H << 1.0, 0.05, 1.5, -0.05, 1.0, -0.75, -0.125, 0.0, 1.3125;
+
+  const auto warp_reference = [&](const WarpImageOptions& options,
+                                  const Eigen::Matrix3d* homography,
+                                  const Camera& src_cam,
+                                  const Camera& tgt_cam) {
+    const bool direct = options.direct_warp_min_scale == 0.0;
+    Camera warp_tgt = tgt_cam;
+    Eigen::Matrix3d warp_H;
+    if (homography != nullptr) {
+      warp_H = *homography;
+      if (!direct) {
+        warp_H *= Eigen::Vector3d(
+                      static_cast<double>(tgt_cam.width) / src_cam.width,
+                      static_cast<double>(tgt_cam.height) / src_cam.height,
+                      1.0)
+                      .asDiagonal();
+      }
+    } else if (!direct) {
+      warp_tgt.Rescale(src_cam.width, src_cam.height);
+    }
+    Bitmap expected(direct ? tgt_cam.width : src_cam.width,
+                    direct ? tgt_cam.height : src_cam.height,
+                    source_image.IsRGB());
+    for (int y = 0; y < expected.Height(); ++y) {
+      for (int x = 0; x < expected.Width(); ++x) {
+        Eigen::Vector3d img_pt(x + 0.5, y + 0.5, 1.0);
+        if (homography != nullptr) {
+          img_pt = warp_H * img_pt;
+          if (img_pt.z() == 0) {
+            continue;
+          }
+        }
+        const auto cam_pt = warp_tgt.CamFromImg(img_pt.hnormalized());
+        const auto src_pt =
+            cam_pt ? src_cam.ImgFromCam(cam_pt->homogeneous()) : std::nullopt;
+        if (!src_pt) {
+          continue;
+        }
+        const double sx = src_pt->x() - 0.5;
+        const double sy = src_pt->y() - 0.5;
+        if (options.interpolation ==
+            WarpImageOptions::Interpolation::kNearestNeighbor) {
+          if (const auto c = source_image.InterpolateNearestNeighbor(sx, sy)) {
+            expected.SetPixel(x, y, *c);
+          }
+        } else if (sx > -0.5 && sx < source_image.Width() - 0.5 && sy > -0.5 &&
+                   sy < source_image.Height() - 0.5) {
+          if (const auto c = source_image.InterpolateBilinear(
+                  std::clamp(
+                      sx, 0.0, static_cast<double>(source_image.Width() - 1)),
+                  std::clamp(sy,
+                             0.0,
+                             static_cast<double>(source_image.Height() - 1)))) {
+            expected.SetPixel(x, y, c->Cast<uint8_t>());
+          }
+        }
+      }
+    }
+    if (!direct) {
+      expected.Rescale(tgt_cam.width, tgt_cam.height);
+    }
+    return expected;
+  };
+
+  // SimpleDivision fails ImgFromCam on wide rays; Equirectangular fails
+  // CamFromImg on back-hemisphere pixels.
+  for (const auto& [src_cam, tgt_cam, expect_partial] :
+       std::vector<std::tuple<Camera, Camera, bool>>{
+           {make_cam(CameraModelId::kOpenCV, 37, 29, -0.15),
+            pinhole_tgt,
+            false},
+           {make_cam(CameraModelId::kSimpleDivision, 37, 29, 0.5),
+            make_cam(CameraModelId::kFOV, 31, 23, 0.8),
+            true},
+           {make_cam(CameraModelId::kSimpleRadial, 37, 29, 0.1),
+            make_cam(CameraModelId::kEquirectangular, 31, 23),
+            true}}) {
+    for (const auto interpolation :
+         {WarpImageOptions::Interpolation::kNearestNeighbor,
+          WarpImageOptions::Interpolation::kBilinear}) {
+      for (const double min_scale : {0.0, 1.0}) {
+        WarpImageOptions options;
+        options.interpolation = interpolation;
+        options.direct_warp_min_scale = min_scale;
+        for (const Eigen::Matrix3d* homography :
+             {static_cast<Eigen::Matrix3d*>(nullptr), &H}) {
+          Bitmap actual;
+          if (homography == nullptr) {
+            WarpImageBetweenCameras(
+                options, src_cam, tgt_cam, source_image, &actual);
+          } else {
+            WarpImageWithHomographyBetweenCameras(
+                options, H, src_cam, tgt_cam, source_image, &actual);
+            if (min_scale == 0.0) {
+              EXPECT_EQ(actual.GetPixel(10, 11), BitmapColor<uint8_t>(0));
+            }
+          }
+          CheckBitmapsExactlyEqual(
+              actual, warp_reference(options, homography, src_cam, tgt_cam));
+          const auto& data = actual.RowMajorData();
+          const size_t zeros = std::count(data.begin(), data.end(), uint8_t{0});
+          EXPECT_LT(zeros, data.size());
+          if (expect_partial || homography != nullptr) {
+            EXPECT_GT(zeros, 0);
+          }
+        }
+      }
+    }
+  }
 }
 
 }  // namespace

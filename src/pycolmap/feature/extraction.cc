@@ -1,8 +1,9 @@
-#include "colmap/feature/extractor.h"
-#include "colmap/feature/sift.h"
-#ifdef COLMAP_ONNX_ENABLED
+// SPDX-License-Identifier: BSD-3-Clause
+
 #include "colmap/feature/aliked.h"
-#endif
+#include "colmap/feature/extractor.h"
+#include "colmap/feature/loma.h"
+#include "colmap/feature/sift.h"
 
 #include "pycolmap/helpers.h"
 #include "pycolmap/sensor/bitmap.h"
@@ -19,16 +20,6 @@
 using namespace colmap;
 using namespace pybind11::literals;
 namespace py = pybind11;
-
-template <typename dtype>
-using pyimage_t =
-    Eigen::Matrix<dtype, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
-
-typedef Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>
-    descriptors_t;
-typedef std::tuple<FeatureKeypointsMatrix, descriptors_t> sift_output_t;
-
-static std::map<int, std::unique_ptr<std::mutex>> sift_gpu_mutexes;
 
 namespace {
 
@@ -58,58 +49,6 @@ class PyFeatureExtractor : public FeatureExtractor,
 };
 
 }  // namespace
-
-class Sift {
- public:
-  Sift(std::optional<FeatureExtractionOptions> options, Device device)
-      : use_gpu_(IsGPU(device)) {
-    PyErr_WarnEx(PyExc_DeprecationWarning,
-                 "pycolmap.Sift is deprecated, use "
-                 "pycolmap.FeatureExtractor.create() instead.",
-                 1);
-    if (options) {
-      options_ = std::move(*options);
-    }
-    options_.use_gpu = use_gpu_;
-    extractor_ = THROW_CHECK_NOTNULL(CreateSiftFeatureExtractor(options_));
-  }
-
-  sift_output_t Extract(const Eigen::Ref<const pyimage_t<uint8_t>>& image) {
-    Bitmap bitmap(image.cols(), image.rows(), /*as_rgb=*/false);
-    std::memcpy(bitmap.RowMajorData().data(), image.data(), bitmap.NumBytes());
-
-    const double scale = bitmap.Thumbnail(options_.EffMaxImageSize());
-
-    FeatureKeypoints feature_keypoints;
-    FeatureDescriptors feature_descriptors;
-    THROW_CHECK(
-        extractor_->Extract(bitmap, &feature_keypoints, &feature_descriptors));
-
-    FeatureKeypointsMatrix keypoints = KeypointsToMatrix(feature_keypoints);
-    const double inv_scale = 1.0 / scale;
-    keypoints.col(0) *= inv_scale;
-    keypoints.col(1) *= inv_scale;
-    keypoints.col(2) *= inv_scale;
-    descriptors_t descriptors = feature_descriptors.ToFloat().data;
-    descriptors /= 512.0f;
-
-    return std::make_tuple(std::move(keypoints), std::move(descriptors));
-  }
-
-  sift_output_t Extract(const Eigen::Ref<const pyimage_t<float>>& image) {
-    const pyimage_t<uint8_t> image_f = (image * 255.0f).cast<uint8_t>();
-    return Extract(image_f);
-  }
-
-  const FeatureExtractionOptions& Options() const { return options_; };
-
-  Device GetDevice() const { return (use_gpu_) ? Device::CUDA : Device::CPU; };
-
- private:
-  std::unique_ptr<FeatureExtractor> extractor_;
-  FeatureExtractionOptions options_;
-  bool use_gpu_ = false;
-};
 
 void BindFeatureExtraction(py::module& m) {
   auto PyNormalization =
@@ -179,7 +118,6 @@ void BindFeatureExtraction(py::module& m) {
           .def("check", &SiftExtractionOptions::Check);
   MakeDataclass(PySiftExtractionOptions);
 
-#ifdef COLMAP_ONNX_ENABLED
   auto PyAlikedExtractionOptions =
       py::classh<AlikedExtractionOptions>(m, "AlikedExtractionOptions")
           .def(py::init<>())
@@ -200,7 +138,48 @@ void BindFeatureExtraction(py::module& m) {
                          "extractor.")
           .def("check", &AlikedExtractionOptions::Check);
   MakeDataclass(PyAlikedExtractionOptions);
-#endif
+
+  auto PyLomaExtractionOptions =
+      py::classh<LomaExtractionOptions>(m, "LomaExtractionOptions")
+          .def(py::init<>())
+          .def_readwrite("max_num_features",
+                         &LomaExtractionOptions::max_num_features,
+                         "Number of keypoints to detect. Recommended is to "
+                         "use either 2048 or 4096.")
+          .def_readwrite("min_score",
+                         &LomaExtractionOptions::min_score,
+                         "Minimum score threshold for keypoint detection.")
+          .def_readwrite("use_bf16",
+                         &LomaExtractionOptions::use_bf16,
+                         "Whether to use the bf16 descriptor variant on CUDA "
+                         "GPUs with compute capability 8.0 or newer (only "
+                         "affects LOMA_B; falls back to fp32 otherwise).")
+          .def_readwrite("use_fast_resize",
+                         &LomaExtractionOptions::use_fast_resize,
+                         "Whether to downsize each image to the "
+                         "descriptor's fixed input resolution with a fast "
+                         "bilinear resample instead of a higher-quality "
+                         "filtered resize. ~2-3x faster on high-resolution "
+                         "images, at a small AUC cost visible only at the "
+                         "tightest rotation-error thresholds.")
+          .def_readwrite("detector_model_path",
+                         &LomaExtractionOptions::detector_model_path,
+                         "Path to the ONNX model file for the LoMa detector "
+                         "(shared across all variants).")
+          .def_readwrite(
+              "descriptor_model_path",
+              &LomaExtractionOptions::descriptor_model_path,
+              "Path to the fp32 ONNX model file for the LOMA_B descriptor.")
+          .def_readwrite(
+              "descriptor_model_path_bf16",
+              &LomaExtractionOptions::descriptor_model_path_bf16,
+              "Path to the bf16 ONNX model file for the LOMA_B descriptor.")
+          .def_readwrite(
+              "descriptor_b128_model_path",
+              &LomaExtractionOptions::descriptor_b128_model_path,
+              "Path to the ONNX model file for the LOMA_B128 descriptor.")
+          .def("check", &LomaExtractionOptions::Check);
+  MakeDataclass(PyLomaExtractionOptions);
 
   auto PyFeatureExtractionOptions =
       py::classh<FeatureExtractionOptions>(m, "FeatureExtractionOptions")
@@ -224,18 +203,20 @@ void BindFeatureExtraction(py::module& m) {
                          "multi-GPU matching, you should separate multiple "
                          "GPU indices by comma, e.g., '0,1,2,3'.")
           .def_readwrite("sift", &FeatureExtractionOptions::sift)
-
+          .def_readwrite("aliked", &FeatureExtractionOptions::aliked)
+          .def_readwrite("loma", &FeatureExtractionOptions::loma)
           .def("requires_rgb", &FeatureExtractionOptions::RequiresRGB)
           .def("requires_opengl", &FeatureExtractionOptions::RequiresOpenGL)
           .def("eff_max_image_size", &FeatureExtractionOptions::EffMaxImageSize)
           .def("check", &FeatureExtractionOptions::Check);
-#ifdef COLMAP_ONNX_ENABLED
-  PyFeatureExtractionOptions.def_readwrite("aliked",
-                                           &FeatureExtractionOptions::aliked);
-#endif
   MakeDataclass(PyFeatureExtractionOptions);
 
   py::classh<FeatureExtractor, PyFeatureExtractor>(m, "FeatureExtractor")
+      .def_static("is_supported",
+                  &FeatureExtractor::IsSupported,
+                  "type"_a,
+                  "Whether the given feature extractor type is supported in "
+                  "this build.")
       .def_static("create",
                   &PyFeatureExtractor::CreateOnDevice,
                   "options"_a = std::nullopt,
@@ -288,19 +269,4 @@ void BindFeatureExtraction(py::module& m) {
           "Extract features from a float32 numpy array with values in "
           "[0, 1] and shape (H, W) or (H, W, 3). Returns "
           "(FeatureKeypoints, FeatureDescriptors).");
-
-  py::classh<Sift>(m, "Sift")
-      .def(py::init<std::optional<FeatureExtractionOptions>, Device>(),
-           "options"_a = std::nullopt,
-           "device"_a = Device::AUTO)
-      .def("extract",
-           py::overload_cast<const Eigen::Ref<const pyimage_t<uint8_t>>&>(
-               &Sift::Extract),
-           "image"_a.noconvert())
-      .def("extract",
-           py::overload_cast<const Eigen::Ref<const pyimage_t<float>>&>(
-               &Sift::Extract),
-           "image"_a.noconvert())
-      .def_property_readonly("options", &Sift::Options)
-      .def_property_readonly("device", &Sift::GetDevice);
 }

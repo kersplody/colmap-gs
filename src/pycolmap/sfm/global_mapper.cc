@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
 #include "colmap/sfm/global_mapper.h"
 
 #include "colmap/controllers/global_pipeline.h"
@@ -45,6 +47,8 @@ void BindGlobalMapper(py::module& m) {
                        &Opts::track_required_tracks_per_view)
         .def_readwrite("track_min_num_views_per_track",
                        &Opts::track_min_num_views_per_track)
+        .def_readwrite("track_max_num_views_per_track",
+                       &Opts::track_max_num_views_per_track)
         .def_readwrite("keep_max_num_tracks", &Opts::keep_max_num_tracks)
         .def_readwrite("max_angular_reproj_error_deg",
                        &Opts::max_angular_reproj_error_deg)
@@ -53,6 +57,12 @@ void BindGlobalMapper(py::module& m) {
         .def_readwrite("min_tri_angle_deg", &Opts::min_tri_angle_deg)
         .def_readwrite("ba_gpu_index", &Opts::ba_gpu_index)
         .def_readwrite("ba_num_iterations", &Opts::ba_num_iterations)
+        .def_readwrite("retriangulation_max_refinements",
+                       &Opts::retriangulation_max_refinements)
+        .def_readwrite("retriangulation_max_refinement_change",
+                       &Opts::retriangulation_max_refinement_change)
+        .def_readwrite("retriangulation_ba_max_num_iterations",
+                       &Opts::retriangulation_ba_max_num_iterations)
         .def_readwrite("ba_skip_fixed_rotation_stage",
                        &Opts::ba_skip_fixed_rotation_stage)
         .def_readwrite("ba_skip_joint_optimization_stage",
@@ -76,6 +86,7 @@ void BindGlobalMapper(py::module& m) {
              "Get bundle adjustment options with shared settings applied.")
         .def("get_retriangulation",
              &Opts::Retriangulation,
+             py::arg("reconstruction") = nullptr,
              "Get retriangulation options with shared settings applied.");
     MakeDataclass(PyOpts);
   }
@@ -96,6 +107,8 @@ void BindGlobalMapper(py::module& m) {
         .def_readwrite("random_seed", &Opts::random_seed)
         .def_readwrite("decompose_relative_pose",
                        &Opts::decompose_relative_pose)
+        .def_readwrite("multiple_models", &Opts::multiple_models)
+        .def_readwrite("min_model_size", &Opts::min_model_size)
         .def_readwrite("mapper", &Opts::mapper);
     MakeDataclass(PyOpts);
   }
